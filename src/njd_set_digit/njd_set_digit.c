@@ -1654,7 +1654,7 @@ static int protect_number_sequence(NJDNumberSequence **sequences, NJDNode *start
    return 1;
 }
 
-static void set_phone_digit_reading(NJDNode *start, NJDNode *end, int first_group_size)
+static void set_phone_digit_reading(NJDNode *start, NJDNode *end, int first_group_size, int has_following_group)
 {
    static const char *readings[] = {
       "ゼロ", "イチ", "ニー", "サン", "ヨン", "ゴー", "ロク", "ナナ", "ハチ", "キュー"
@@ -1665,7 +1665,10 @@ static void set_phone_digit_reading(NJDNode *start, NJDNode *end, int first_grou
    int total = number_size(start, end);
    int second_group_size = first_group_size == 4 ? 3 : 4;
    int group_size = first_group_size > 0 ? first_group_size : total;
+   int has_counter_after = end->next != NULL &&
+      strcmp(NJDNode_get_pos_group2(end->next), NJD_SET_DIGIT_JOSUUSHI) == 0;
    for (node = start; node != end->next; node = node->next, index++) {
+      int is_short_three_digit_tail;
       /* 「07032245679」は休止のない3-4-4の組として数え、組ごとにアクセント句を分ける */
       if (first_group_size > 0 &&
           (index == first_group_size || index == first_group_size + second_group_size)) {
@@ -1676,10 +1679,22 @@ static void set_phone_digit_reading(NJDNode *start, NJDNode *end, int first_grou
       NJDNode_set_pos_group1(node, NJD_SET_DIGIT_KAZU);
       digit = number_digit(node);
       NJDNode_set_pos_group1(node, "一般");
-      NJDNode_set_read(node, (char *) readings[digit]);
-      NJDNode_set_pron(node, (char *) readings[digit]);
-      /* 3桁の組の真ん中の0は、前後が0以外のときだけ部屋番号と同じく「マル」と読む (「104」は「イチマルヨン」、「802」は「ハチマルニー」) */
-      /* 0が続く「500」「009」と、組の先頭と末尾の0 (「110」「070」)、4桁の組の0は「ゼロ」のまま読む */
+      /* 2・5 は後ろに番号の組が続く場合 (「802-2233」) や4桁など偶数桁の末尾 (「5675」) ではリズムを保つため2モーラへ伸ばす */
+      /* 後ろに番号の組が続かない3桁の末尾 (「215」「152」「802」) だけは伸ばさず1モーラの「ニ」「ゴ」にする */
+      is_short_three_digit_tail = (digit == 2 || digit == 5) &&
+         group_size == 3 && group_index == 2 &&
+         !has_following_group && index == total - 1;
+      if (is_short_three_digit_tail) {
+         NJDNode_set_read(node, digit == 2 ? "ニ" : "ゴ");
+         NJDNode_set_pron(node, digit == 2 ? "ニ" : "ゴ");
+         NJDNode_set_mora_size(node, 1);
+      } else {
+         NJDNode_set_read(node, (char *) readings[digit]);
+         NJDNode_set_pron(node, (char *) readings[digit]);
+         NJDNode_set_mora_size(node, 2);
+      }
+      /* 3桁の組の真ん中の0は、前後が0以外のときだけ「マル」と読む (「104」は「イチマルヨン」、「802」は「ハチマルニ」、「807」は「ハチマルナナ」) */
+      /* 0が続く「500」「100」「009」と、組の先頭と末尾の0 (「870」「110」「070」)、4桁の組の0は「ゼロ」のまま読む */
       if (digit == 0 && group_size == 3 && group_index == 1 && previous_digit != 0) {
          NJDNode_set_pos_group1(node->next, NJD_SET_DIGIT_KAZU);
          if (number_digit(node->next) != 0) {
@@ -1689,38 +1704,17 @@ static void set_phone_digit_reading(NJDNode *start, NJDNode *end, int first_grou
          NJDNode_set_pos_group1(node->next, "一般");
       }
       previous_digit = digit;
-      NJDNode_set_mora_size(node, 2);
       NJDNode_set_acc(node, accents[digit]);
       NJDNode_set_chain_rule(node, "C5");
-      NJDNode_set_chain_flag(node, group_index % 2 == 0 ? 0 : 1);
+      /* 助数詞が続かない3桁末尾の1モーラ「ニ」「ゴ」は、単独の1モーラ句にせず直前の2桁句へ結合して「ハチマ＼ルニ」「ニーイ＼チゴ」にする */
+      if (is_short_three_digit_tail && !has_counter_after)
+         NJDNode_set_chain_flag(node, 1);
+      else
+         NJDNode_set_chain_flag(node, group_index % 2 == 0 ? 0 : 1);
       /* 「32」は4モーラの核3で「サンニ＼ー」、「123」の最後の3は平板の別句にする */
       if (group_index % 2 == 1)
          NJDNode_set_acc(node->prev, 3);
       group_index++;
-   }
-}
-
-static void set_postal_zero_reading(NJDNode *start, NJDNode *end)
-{
-   NJDNode *node;
-   int has_nonzero = 0, digit;
-   /* 郵便番号の「102」「100」は、0以外の数字の後に続く0を「マル」と読み、組の頭の「0001」の0は「ゼロ」のまま読む */
-   for (node = start; node != end->next; node = node->next) {
-      NJDNode_set_pos_group1(node, NJD_SET_DIGIT_KAZU);
-      digit = number_digit(node);
-      NJDNode_set_pos_group1(node, "一般");
-      if (digit != 0) {
-         has_nonzero = 1;
-         continue;
-      }
-      if (has_nonzero == 0)
-         continue;
-      NJDNode_set_read(node, "マル");
-      NJDNode_set_pron(node, "マル");
-      NJDNode_set_acc(node, 0);
-      /* 「イチマル」は2桁の組で「イチマ＼ル」にする */
-      if (node != start && NJDNode_get_chain_flag(node) == 1)
-         NJDNode_set_acc(node->prev, 3);
    }
 }
 
@@ -1904,23 +1898,11 @@ static int long_number_digit_reading(NJDNode *start, NJDNode *end)
 
 static void set_identifier_digit_reading(NJDNode *start, NJDNode *end)
 {
-   NJDNode *node, *counter = end->next;
+   NJDNode *counter = end->next;
    int digit;
-   set_phone_digit_reading(start, end, 0);
-   /* 「802号室」「一〇二」は0をマルと読むが、電話・郵便の0はゼロのままにする */
-   for (node = start; node != end->next; node = node->next) {
-      NJDNode_set_pos_group1(node, NJD_SET_DIGIT_KAZU);
-      digit = number_digit(node);
-      NJDNode_set_pos_group1(node, "一般");
-      if (digit == 0) {
-         NJDNode_set_read(node, "マル");
-         NJDNode_set_pron(node, "マル");
-         NJDNode_set_acc(node, 0);
-      }
-      if (node != start && NJDNode_get_chain_flag(node) == 1)
-         NJDNode_set_acc(node->prev, 3);
-   }
-   /* 「802号室」の末尾は「ニゴ＼ーシツ」で結合し、助数詞の直前の2・5は1モーラに戻す */
+   /* 0 の「マル」読み (3桁の中間のみ) と 2・5 の長音化は set_phone_digit_reading() の共通規則を使う */
+   set_phone_digit_reading(start, end, 0, 0);
+   /* 「802号室」「一二号室」の末尾は助数詞と結合し、助数詞の直前の2・5は1モーラに戻す */
    if (counter != NULL && strcmp(NJDNode_get_pos_group2(counter), NJD_SET_DIGIT_JOSUUSHI) == 0) {
       NJDNode_set_pos_group1(end, NJD_SET_DIGIT_KAZU);
       digit = number_digit(end);
@@ -2125,7 +2107,7 @@ static NJDNumberSequence *prepare_number_sequences(NJD *njd)
          number_groups = groups;
          for (groups = 0; groups < number_groups; groups++) {
             if (protect_number_sequence(&sequences, start[groups], end[groups]))
-               set_phone_digit_reading(start[groups], end[groups], 0);
+               set_phone_digit_reading(start[groups], end[groups], 0, groups < number_groups - 1);
             /* 「070ー3224」の長音記号を休止へ変え、「の」はそのまま発音する */
             for (separator = end[groups]->next;
                  groups < number_groups - 1 && separator != start[groups + 1]; separator = separator->next) {
@@ -2163,7 +2145,7 @@ static NJDNumberSequence *prepare_number_sequences(NJD *njd)
                first_group = 2;
          }
          if (protect_number_sequence(&sequences, node, end[0]))
-            set_phone_digit_reading(node, end[0], first_group);
+            set_phone_digit_reading(node, end[0], first_group, 0);
       }
       /* 「〒123-4567」「123-4567」は3桁と4桁を別々に数え、ハイフンで休止するが、助数詞が続く「価格は123-4567円」は通常の数量として扱う */
       else if (groups == 2 && size[0] == 3 && size[1] == 4 &&
@@ -2171,9 +2153,7 @@ static NJDNumberSequence *prepare_number_sequences(NJD *njd)
                (postal_context || !has_identifier_context(node))) {
          for (groups = 0; groups < 2; groups++) {
             if (protect_number_sequence(&sequences, start[groups], end[groups])) {
-               set_phone_digit_reading(start[groups], end[groups], 0);
-               if (postal_context)
-                  set_postal_zero_reading(start[groups], end[groups]);
+               set_phone_digit_reading(start[groups], end[groups], 0, groups == 0);
             }
          }
          for (separator = end[0]->next; separator != start[1]; separator = separator->next) {
@@ -2200,13 +2180,9 @@ static NJDNumberSequence *prepare_number_sequences(NJD *njd)
          continue;
       }
       /* 「郵便番号1234567」は休止のない3-4の組として桁読みする */
-      /* 0は区切りのある「〒100-0001」と同じく、組ごとに郵便番号の読み方で「マル」にする */
       else if (groups == 1 && size[0] == 7 && postal_context && !has_quantity_suffix) {
          if (protect_number_sequence(&sequences, node, end[0])) {
-            set_phone_digit_reading(node, end[0], 3);
-            next = node->next->next;
-            set_postal_zero_reading(node, next);
-            set_postal_zero_reading(next->next, end[0]);
+            set_phone_digit_reading(node, end[0], 3, 0);
          }
       }
       /* 「01号室」「02番」は全桁を番号として保ち、「03本」「01個」「04人」は末尾を通常の助数詞処理に渡して「サンボン」「イッコ」「ヨニン」を作る */
@@ -2785,6 +2761,58 @@ static void set_approximate_counter_accents(NJD *njd)
       NJDNode_set_chain_flag(node, 1);
       if (is_flat)
          NJDNode_set_chain_rule(counter, "F5");
+   }
+}
+
+static void set_address_number_phrases(NJD *njd)
+{
+   NJDNode *node, *cursor;
+   int has_address_chain;
+   /* 地名 (「明野西」「六本木」) の直後の数詞や、番地表記 (「中央1の3」「明野西1の3の13」) の「数+の+数」の先頭は前の名詞へ結合しない */
+   for (node = njd->head; node != NULL; node = node->next) {
+      if (node->prev == NULL || NJDNode_get_chain_flag(node) >= 0)
+         continue;
+      if (strcmp(NJDNode_get_pos(node), "名詞") != 0 ||
+          strcmp(NJDNode_get_pos_group1(node), NJD_SET_DIGIT_KAZU) != 0)
+         continue;
+      if (strcmp(NJDNode_get_pos(node->prev), "名詞") != 0 ||
+          strcmp(NJDNode_get_pos_group1(node->prev), NJD_SET_DIGIT_KAZU) == 0)
+         continue;
+      if (strcmp(NJDNode_get_pos_group1(node->prev), "固有名詞") == 0 &&
+          strcmp(NJDNode_get_pos_group2(node->prev), "地域") == 0) {
+         NJDNode_set_chain_flag(node, 0);
+         continue;
+      }
+      cursor = node->next;
+      while (cursor != NULL &&
+             strcmp(NJDNode_get_pos(cursor), "名詞") == 0 &&
+             strcmp(NJDNode_get_pos_group1(cursor), NJD_SET_DIGIT_KAZU) == 0)
+         cursor = cursor->next;
+      has_address_chain = 0;
+      while (cursor != NULL &&
+             strcmp(NJDNode_get_pos(cursor), "助詞") == 0 &&
+             strcmp(NJDNode_get_pos_group1(cursor), "連体化") == 0 &&
+             strcmp(NJDNode_get_string(cursor), "の") == 0 &&
+             cursor->next != NULL &&
+             strcmp(NJDNode_get_pos(cursor->next), "名詞") == 0 &&
+             strcmp(NJDNode_get_pos_group1(cursor->next), NJD_SET_DIGIT_KAZU) == 0) {
+         has_address_chain = 1;
+         cursor = cursor->next;
+         while (cursor != NULL &&
+                strcmp(NJDNode_get_pos(cursor), "名詞") == 0 &&
+                strcmp(NJDNode_get_pos_group1(cursor), NJD_SET_DIGIT_KAZU) == 0)
+            cursor = cursor->next;
+      }
+      if (!has_address_chain)
+         continue;
+      /* 「パート2の3行目」「章2の3ページ」「グループ2の3人目」のように末尾の数詞に一般の助数詞が続く表現は番地ではない */
+      if (cursor != NULL &&
+          (is_counter_after_digits(cursor) ||
+           strcmp(NJDNode_get_pos_group1(cursor), NJD_SET_DIGIT_FUKUSHIKANOU) == 0) &&
+          strcmp(NJDNode_get_string(cursor), "番地") != 0 &&
+          strcmp(NJDNode_get_string(cursor), "号室") != 0)
+         continue;
+      NJDNode_set_chain_flag(node, 0);
    }
 }
 
@@ -3531,6 +3559,7 @@ void njd_set_digit(NJD * njd)
    set_approximate_counter_accents(njd);
    set_day_word_suffix_accents(njd);
    finish_number_sequences(number_sequences);
+   set_address_number_phrases(njd);
    set_restored_month_accents(njd);
    set_identifier_numerical_accents(njd);
    set_flight_number_accent(njd);
