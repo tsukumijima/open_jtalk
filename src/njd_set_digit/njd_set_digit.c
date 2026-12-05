@@ -964,7 +964,7 @@ static int ends_with_sokuon_or_hatsuon(const char *pron)
 static int is_sokuon_odaka_counter(NJDNode *counter)
 {
    static const char *counters[] = {
-      "発", "匹", "冊", "室", "隻", "拍", "泊", "客", "脚", "曲", "局", "尺", "色", "食", "節", "滴", NULL
+      "発", "匹", "冊", "室", "隻", "足", "拍", "泊", "客", "脚", "曲", "局", "尺", "色", "食", "節", "滴", NULL
    };
    int i;
    for (i = 0; counters[i] != NULL; i++)
@@ -1034,10 +1034,89 @@ static int is_day_count_context(NJDNode *digit, NJDNode *following)
    return 0;
 }
 
+static int is_builtin_dk_counter(NJDNode *node)
+{
+   return node != NULL &&
+          strcmp(NJDNode_get_string(node), "ＤＫ") == 0 &&
+          strcmp(NJDNode_get_read(node), "ディーケイ") == 0 &&
+          NJDNode_get_mora_size(node) == 4 &&
+          NJDNode_get_acc(node) == 3;
+}
+
+static int is_builtin_ldk_counter(NJDNode *node)
+{
+   return node != NULL &&
+          strcmp(NJDNode_get_string(node), "ＬＤＫ") == 0 &&
+          strcmp(NJDNode_get_read(node), "エルディーケイ") == 0 &&
+          NJDNode_get_mora_size(node) == 6 &&
+          NJDNode_get_acc(node) == 3;
+}
+
+static int is_counter_word_node(NJDNode *node)
+{
+   if (node == NULL)
+      return 0;
+   if (strcmp(NJDNode_get_string(node), "ＤＫ") == 0)
+      return is_builtin_dk_counter(node);
+   if (strcmp(NJDNode_get_string(node), "ＬＤＫ") == 0)
+      return is_builtin_ldk_counter(node);
+   return search_numerative_class(njd_set_digit_rule_counter_words, node);
+}
+
 static int is_counter_after_digits(NJDNode *node)
 {
    return node != NULL && (strcmp(NJDNode_get_pos_group2(node), NJD_SET_DIGIT_JOSUUSHI) == 0 ||
-                           search_numerative_class(njd_set_digit_rule_counter_words, node));
+                           is_counter_word_node(node));
+}
+
+static int is_garment_length_word(NJDNode *node)
+{
+   const char *str;
+   const char *read;
+   if (node == NULL ||
+       strcmp(NJDNode_get_pos(node), "名詞") != 0 ||
+       strcmp(NJDNode_get_pos_group1(node), "一般") != 0)
+      return 0;
+   str = NJDNode_get_string(node);
+   read = NJDNode_get_read(node);
+   return (strcmp(str, "袖") == 0 && strcmp(read, "ソデ") == 0) ||
+          (strcmp(str, "丈") == 0 && strcmp(read, "タケ") == 0);
+}
+
+static int is_remaining_time_before_garment(NJDNode *num_start, NJDNode *garment, int is_nani)
+{
+   NJDNode *prev;
+   const char *prev_str;
+   if (num_start == NULL || num_start->prev == NULL)
+      return 0;
+   prev = num_start->prev;
+   prev_str = NJDNode_get_string(prev);
+   /* 「もう3分丈を詰める」「残り3分丈を詰める」のように残り時間を示す語の直後は時間量の「フン」を保つ */
+   if (strcmp(prev_str, "もう") == 0 || strcmp(prev_str, "残り") == 0)
+      return 1;
+   /* 「あと何分丈を詰めるのにかかりますか」「あと3分丈を詰める」は時間文脈だが、「あと7分丈のズボンも買った」は列挙なので残す */
+   if (strcmp(prev_str, "あと") == 0) {
+      if (is_nani)
+         return 1;
+      if (garment != NULL && garment->next != NULL &&
+          strcmp(NJDNode_get_string(garment->next), "を") == 0 &&
+          strcmp(NJDNode_get_pos(garment->next), "助詞") == 0)
+         return 1;
+   }
+   return 0;
+}
+
+static int is_garment_length_after_fun(NJDNode *fun_node)
+{
+   NJDNode *num_start;
+   if (fun_node == NULL || fun_node->prev == NULL || !is_garment_length_word(fun_node->next))
+      return 0;
+   num_start = fun_node->prev;
+   while (num_start->prev != NULL &&
+          strcmp(NJDNode_get_pos_group1(num_start->prev), NJD_SET_DIGIT_KAZU) == 0)
+      num_start = num_start->prev;
+   return !is_remaining_time_before_garment(
+       num_start, fun_node->next, strcmp(NJDNode_get_string(fun_node->prev), "何") == 0);
 }
 
 static const char *ratio_or_fraction_reading_of_fun(NJDNode *fun)
@@ -1076,13 +1155,20 @@ static void set_digit_accent_rules(NJD * njd)
    /* 数詞の末尾に合わせて、助数詞との結合後のアクセント核を決める */
    for (counter = njd->head->next; counter != NULL; counter = counter->next) {
       node = counter->prev;
-      /* 「場所」「選」「機種」「地区」は辞書に名詞,一般 と名詞,接尾,一般 の行しかないが、数詞に続くときは助数詞としてアクセントを決める */
+      /* 「何選」の「何」は代名詞として解析されるため、後ろが「選」のときだけ数詞と同じく前部末型にする */
+      if (strcmp(NJDNode_get_string(node), "何") == 0 && strcmp(NJDNode_get_string(counter), "選") == 0 &&
+          strcmp(NJDNode_get_pron(node), "ナン") == 0) {
+         NJDNode_set_chain_rule(counter, "F4@-1");
+         continue;
+      }
+      /* 「場所」「選」「機種」「地区」「ＤＫ」「ＬＤＫ」は辞書に名詞,一般 と名詞,接尾,一般 の行しかないが、数詞に続くときは助数詞としてアクセントを決める */
       /* 助数詞の行を辞書に足すと、「同一機種」「唯一地区」の「一」まで数詞に分けて「ドーイチキシュ」と読むので、名詞,一般 の行のまま扱う */
       if (strcmp(NJDNode_get_pos_group1(node), NJD_SET_DIGIT_KAZU) != 0 ||
           (strcmp(NJDNode_get_pos_group2(counter), NJD_SET_DIGIT_JOSUUSHI) != 0 &&
            strcmp(NJDNode_get_pos_group1(counter), NJD_SET_DIGIT_FUKUSHIKANOU) != 0 &&
            strcmp(NJDNode_get_string(counter), "場所") != 0 && strcmp(NJDNode_get_string(counter), "選") != 0 &&
-           strcmp(NJDNode_get_string(counter), "機種") != 0 && strcmp(NJDNode_get_string(counter), "地区") != 0))
+           strcmp(NJDNode_get_string(counter), "機種") != 0 && strcmp(NJDNode_get_string(counter), "地区") != 0 &&
+           !is_builtin_dk_counter(counter) && !is_builtin_ldk_counter(counter)))
          continue;
       digit = get_digit(node, 0);
       is_compound = node->prev != NULL &&
@@ -1092,9 +1178,18 @@ static void set_digit_accent_rules(NJD * njd)
       /* 「選」も数詞の後では前部末型で「サ＼ンセン」「ゴ＼セン」と読み、辞書の接尾辞の行の平板型は使わない */
       if (strcmp(NJDNode_get_string(counter), "個") == 0 || strcmp(NJDNode_get_string(counter), "選") == 0)
          NJDNode_set_chain_rule(counter, "C3");
-      /* 「機種」「地区」は助数詞の核を保って「イチキ＼シュ」「イチチ＼ク」と読む */
-      if (strcmp(NJDNode_get_string(counter), "機種") == 0 || strcmp(NJDNode_get_string(counter), "地区") == 0)
+      /* 「機種」「地区」「ＤＫ」は助数詞の核を保って「イチキ＼シュ」「イチチ＼ク」「ジューディーケ＼ー」と読む */
+      if (strcmp(NJDNode_get_string(counter), "機種") == 0 || strcmp(NJDNode_get_string(counter), "地区") == 0 ||
+          is_builtin_dk_counter(counter))
          NJDNode_set_chain_rule(counter, "C1");
+      /* 数詞に続く内蔵辞書の「ＬＤＫ」は「エルディーケ＼ー」の核と長音に揃えて結合する */
+      /* ユーザー辞書で別の読みやアクセント核を登録した「ＬＤＫ」は上書きしない */
+      if (is_builtin_ldk_counter(counter)) {
+         NJDNode_set_pron(counter, "エルディーケー");
+         NJDNode_set_mora_size(counter, 6);
+         NJDNode_set_acc(counter, 5);
+         NJDNode_set_chain_rule(counter, "C1");
+      }
 
       /* 「人」は2桁以上の数と「六」「七」「八」「九 (キュー)」の後で前部末型にし、1拍で読む「四 (ヨ)」「五」「九 (ク)」の後では助数詞のアクセント核をそのまま使う */
       /* 1語で数を表す「十」「百」「千」「何」の後も、2桁以上の数と同じく前部末型にする (「ジュ＼ーニン」「ヒャク＼ニン」「ナ＼ンニン」) */
@@ -1123,15 +1218,18 @@ static void set_digit_accent_rules(NJD * njd)
          NJDNode_set_chain_rule(counter, !is_compound && (strcmp(NJDNode_get_read(node), "ヒト") == 0 ||
                                                          strcmp(NJDNode_get_read(node), "フタ") == 0) ? "C3" : "C4");
 
-      /* 「尺」は二・五・六の後、「節」は六の後、「足」は一の後で尾高型にする (「ニシャク＼」「ロクセツ＼」「イッソク＼」) */
+      /* 「層」はどの数に続く場合も平板型にする (「イッソー」「サンソー」「ニジュッソー」) */
+      if (strcmp(NJDNode_get_string(counter), "層") == 0)
+         NJDNode_set_chain_rule(counter, "F5");
+
+      /* 「尺」は二・五・六の後、「節」は六の後で尾高型にする (「ニシャク＼」「ロクセツ＼」) */
       /* 11〜19 の一の位も同じ型にし (「ジューロクシャク＼」「ジュ＼ー・ゴシャク＼」)、21以上の数の後は前部末型のままにする */
       if ((!is_compound ||
            (strcmp(NJDNode_get_string(node->prev), NJD_SET_DIGIT_TEN) == 0 &&
             (node->prev->prev == NULL ||
              strcmp(NJDNode_get_pos_group1(node->prev->prev), NJD_SET_DIGIT_KAZU) != 0))) &&
           ((strcmp(NJDNode_get_string(counter), "尺") == 0 && (digit == 2 || digit == 5 || digit == 6)) ||
-           (strcmp(NJDNode_get_string(counter), "節") == 0 && digit == 6) ||
-           (strcmp(NJDNode_get_string(counter), "足") == 0 && digit == 1 && !is_compound)))
+           (strcmp(NJDNode_get_string(counter), "節") == 0 && digit == 6)))
          NJDNode_set_chain_rule(counter, "F4@2");
 
       /* 「石」は一・六・八の後と、単独の「十」の後で尾高型にする (「イッコク＼」「ジュッコク＼」) */
@@ -1140,11 +1238,17 @@ static void set_digit_accent_rules(NJD * njd)
            (!is_compound && strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0)))
          NJDNode_set_chain_rule(counter, "F4@2");
 
-      /* 「十一日」「十二日」などは尾高型で結合する */
+      /* 「十一日」「十二日」などは尾高型で結合する (ただし序数の「第12日」は前部末型の「ダ＼イ・ジューニ＼ニチ」を保つ) */
       /* 順番を表す「第2日」「第10日」の1桁の数と単独の「十」も、同じく一・二・六・七・八・十の後で尾高型にする */
+      /* 単独の「百」に続く「百日」も尾高型にする (「ヒャクニチ＼」) */
       /* 「1.2日」の小数部や「2、3日」の概数は「ニ＼ニチ」のままにするので、「第」の後に限る */
       if (strcmp(NJDNode_get_string(counter), NJD_SET_DIGIT_NICHI) == 0 &&
-          ((is_compound && (digit == 1 || digit == 2 || digit == 6 || digit == 7 || digit == 8)) ||
+          ((is_compound &&
+            (digit == 1 || digit == 6 || digit == 7 || digit == 8 ||
+             (digit == 2 &&
+              !(strcmp(NJDNode_get_string(node->prev), NJD_SET_DIGIT_TEN) == 0 &&
+                node->prev->prev != NULL && strcmp(NJDNode_get_string(node->prev->prev), "第") == 0)))) ||
+           (!is_compound && strcmp(NJDNode_get_string(node), njd_set_digit_rule_numeral_list5[1]) == 0) ||
            (!is_compound && node->prev != NULL && strcmp(NJDNode_get_string(node->prev), "第") == 0 &&
             (digit == 1 || digit == 2 || digit == 6 || digit == 7 || digit == 8 ||
              strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0))))
@@ -1174,29 +1278,32 @@ static void set_digit_accent_rules(NJD * njd)
                         strcmp(NJDNode_get_string(counter), "段") == 0 ||
                         strcmp(NJDNode_get_string(counter), "問") == 0))
          NJDNode_set_chain_rule(counter, "F5");
-      /* 「三」に続く「番」も、数詞の桁にかかわらず平板型にする (「サンバン」「ニ＼ジュー・サンバン」) */
-      /* 11〜19を1句で読む「十三番」は「ジューサ＼ンバン」と核を置くので、前に別の数がない「十」に続く「三」は除く */
-      if (digit == 3 && strcmp(NJDNode_get_string(counter), "番") == 0 &&
+      /* 「三」に続く「番」「年」は、13 (「十三番」「十三年」) を除き数詞の桁にかかわらず後部を平板型にする (「サンバン」「ニ＼ジュー・サンネン」) */
+      if (digit == 3 &&
+          (strcmp(NJDNode_get_string(counter), "番") == 0 || strcmp(NJDNode_get_string(counter), "年") == 0) &&
           !(is_compound && strcmp(NJDNode_get_string(node->prev), NJD_SET_DIGIT_TEN) == 0 &&
             (node->prev->prev == NULL ||
              strcmp(NJDNode_get_pos_group1(node->prev->prev), NJD_SET_DIGIT_KAZU) != 0)))
          NJDNode_set_chain_rule(counter, "F5");
-      /* 「年」は1拍で読む「四 (ヨ)」「九 (ク)」の後と、単独の「三」の後でも平板型にする */
+      /* 「年」は1拍で読む「四 (ヨ)」「九 (ク)」の後でも平板型にする */
       if (strcmp(NJDNode_get_string(counter), "年") == 0 &&
-          ((NJDNode_get_mora_size(node) == 1 && (digit == 4 || digit == 9)) ||
-           (!is_compound && digit == 3)))
+          NJDNode_get_mora_size(node) == 1 && (digit == 4 || digit == 9))
          NJDNode_set_chain_rule(counter, "F5");
 
-      /* 「二十回」などの10の倍数と「千回」は、助数詞より前にアクセント核を置く */
+      /* 「二十回」などの10の倍数と「千回」「何回」は、助数詞より前にアクセント核を置く */
       if (strcmp(NJDNode_get_string(counter), "回") == 0 &&
           (strcmp(NJDNode_get_string(node), njd_set_digit_rule_numeral_list5[2]) == 0 ||
+           strcmp(NJDNode_get_string(node), "何") == 0 ||
            (is_compound && strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0)))
+         NJDNode_set_chain_rule(counter, "F4@-1");
+      /* 「何着」は「ナ＼ンチャク」と助数詞より前にアクセント核を置く */
+      if (strcmp(NJDNode_get_string(counter), "着") == 0 && strcmp(NJDNode_get_string(node), "何") == 0)
          NJDNode_set_chain_rule(counter, "F4@-1");
       /* 「二十選」「二十等」も、「ニジュ＼ッセン」「ニジュ＼ットー」と助数詞より前にアクセント核を置く */
       if ((strcmp(NJDNode_get_string(counter), "選") == 0 || strcmp(NJDNode_get_string(counter), "等") == 0) &&
           is_compound && strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0)
          NJDNode_set_chain_rule(counter, "F4@-1");
-      /* 「発」「匹」「冊」などは、促音で終わる数詞 (「イッ」「ロッ」「ハッ」「ジュッ」「ヒャッ」) に続くときだけ尾高型にする (「イッパツ＼」「ロッピキ＼」) */
+      /* 「発」「匹」「冊」「足」などは、促音で終わる数詞 (「イッ」「ロッ」「ハッ」「ジュッ」「ヒャッ」) に続くとき尾高型にする (「イッパツ＼」「ロッピキ＼」) */
       /* ほかの数詞では前部末型のまま「サ＼ンパツ」と読み、同じ促音でも「頭」「点」「個」などは尾高型にしない */
       /* 「二十冊」などの十の倍数は「ニジュ＼ッサツ」と「ジュ」の直後で下がるので、尾高型にしない */
       if (is_sokuon_odaka_counter(counter) &&
@@ -1207,34 +1314,76 @@ static void set_digit_accent_rules(NJD * njd)
          snprintf(rule, sizeof(rule), "F4@%d", NJDNode_get_mora_size(counter));
          NJDNode_set_chain_rule(counter, rule);
       }
+      /* 促音にならず無声化拍で終わる数詞に続く尾高型 (「ロクサツ＼」「ヒャクサツ＼」「ロクシツ＼」「ロクソク＼」「ロクテキ＼」「ハチキャク＼」) と、 */
+      /* 個別数詞の尾高型 (「ロックチ＼」「ハックチ＼」「ハッパチ＼」「イッツ＼ー」) を合わせる */
+      if ((((strcmp(NJDNode_get_string(counter), "冊") == 0 || strcmp(NJDNode_get_string(counter), "室") == 0 ||
+             strcmp(NJDNode_get_string(counter), "足") == 0 || strcmp(NJDNode_get_string(counter), "滴") == 0) &&
+            digit == 6) ||
+           (strcmp(NJDNode_get_string(counter), "冊") == 0 && !is_compound &&
+            strcmp(NJDNode_get_string(node), njd_set_digit_rule_numeral_list5[1]) == 0) ||
+           ((strcmp(NJDNode_get_string(counter), "客") == 0 || strcmp(NJDNode_get_string(counter), "脚") == 0) &&
+            digit == 8) ||
+           (strcmp(NJDNode_get_string(counter), "口") == 0 && (digit == 6 || digit == 8)) ||
+           (strcmp(NJDNode_get_string(counter), "鉢") == 0 && digit == 8) ||
+           (strcmp(NJDNode_get_string(counter), "通") == 0 && !is_compound && digit == 1))) {
+         char rule[8];
+         snprintf(rule, sizeof(rule), "F4@%d", NJDNode_get_mora_size(counter));
+         NJDNode_set_chain_rule(counter, rule);
+      }
+      /* 「合」「貫」「寸」は助数詞の1拍目の後に核を置く型を優先する (「イチゴ＼ー」「イッカ＼ン」「イッス＼ン」) */
+      if ((strcmp(NJDNode_get_string(counter), "合") == 0 &&
+           (digit == 1 || digit == 2 || digit == 5 || digit == 6 || digit == 8 ||
+            (is_compound && digit == 7 && strcmp(NJDNode_get_string(node->prev), NJD_SET_DIGIT_TEN) == 0))) ||
+          (strcmp(NJDNode_get_string(counter), "貫") == 0 &&
+           (digit == 1 || digit == 2 || digit == 3 || digit == 5 || digit == 6 || digit == 8 ||
+            strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0)) ||
+          (strcmp(NJDNode_get_string(counter), "寸") == 0 &&
+           (digit == 1 || digit == 2 || digit == 5 || digit == 6 || digit == 8 ||
+            (!is_compound && strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0))))
+         NJDNode_set_chain_rule(counter, "C2");
       /* 「二十点」「二十戦」などの10の倍数も、「ニジュ＼ッテン」「ニジュ＼ッセン」と助数詞より前にアクセント核を置く */
       if ((strcmp(NJDNode_get_string(counter), "点") == 0 ||
            strcmp(NJDNode_get_string(counter), "戦") == 0) &&
           is_compound && strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) == 0)
          NJDNode_set_chain_rule(counter, "F4@-1");
 
-      /* 袖丈の「1分袖」「10分袖」は、「ブ」と読む「分」と名詞の「袖」の間で句を切らず、「イチブ＼ソデ」「ジューブ＼ソデ」と「ブ」の後で下げる */
+      /* 袖丈・裾丈の「1分袖」「7分丈」は、「ブ」と読む「分」と一般名詞の「袖」「丈」の間で句を切らず、「イチブ＼ソデ」「シチブ＼タケ」と「ブ」の後で下げる */
       if (strcmp(NJDNode_get_string(counter), "分") == 0 && strcmp(NJDNode_get_pron(counter), "ブ") == 0 &&
-          counter->next != NULL && strcmp(NJDNode_get_string(counter->next), "袖") == 0) {
+          is_garment_length_word(counter->next)) {
          NJDNode_set_chain_flag(counter->next, 1);
          NJDNode_set_chain_rule(counter->next, "C3");
       }
 
-      /* 「日目」は尾高型、「人前」は平板型にし、別のノードに分かれた「目」「前」まで1つのアクセント句にまとめる */
+      /* 算用数字の「4畳半」は、1語の「四畳半」と同じく「ヨジョ＼ーハン」と1句で読む */
+      if (!is_compound && digit == 4 && strcmp(NJDNode_get_read(node), "ヨ") == 0 &&
+          strcmp(NJDNode_get_string(counter), "畳") == 0 &&
+          counter->next != NULL && strcmp(NJDNode_get_string(counter->next), "半") == 0) {
+         NJDNode_set_chain_rule(counter, "C2");
+         NJDNode_set_chain_flag(counter->next, 1);
+         NJDNode_set_chain_rule(counter->next, "F1");
+      }
+
+      /* 「日目」「幕目」「年目」「時間目」は尾高型、「人前」は平板型にし、別のノードに分かれた「目」「前」まで1つのアクセント句にまとめる */
       if (counter->next != NULL && NJDNode_get_chain_flag(counter->next) != 0 &&
           strcmp(NJDNode_get_pos_group1(counter->next), "接尾") == 0) {
-         /* 「幕目」も「日目」と同じく尾高型にする (「ナナマクメ＼」) */
          if ((strcmp(NJDNode_get_string(counter), NJD_SET_DIGIT_NICHI) == 0 ||
-              strcmp(NJDNode_get_string(counter), "幕") == 0) &&
+              strcmp(NJDNode_get_string(counter), "幕") == 0 ||
+              strcmp(NJDNode_get_string(counter), "年") == 0) &&
              strcmp(NJDNode_get_string(counter->next), "目") == 0)
             NJDNode_set_chain_rule(counter->next, "F4@1");
          if (strcmp(NJDNode_get_string(counter), NJD_SET_DIGIT_NIN) == 0 &&
              strcmp(NJDNode_get_string(counter->next), "前") == 0)
             NJDNode_set_chain_rule(counter->next, "F5");
+         if (strcmp(NJDNode_get_string(counter), "時") == 0 &&
+             strcmp(NJDNode_get_string(counter->next), "間") == 0 &&
+             counter->next->next != NULL && NJDNode_get_chain_flag(counter->next->next) != 0 &&
+             strcmp(NJDNode_get_string(counter->next->next), "目") == 0 &&
+             strcmp(NJDNode_get_pos_group1(counter->next->next), "接尾") == 0)
+            NJDNode_set_chain_rule(counter->next->next, "F4@1");
       }
    }
 
-   /* NHK アクセント辞典の付録の数詞と助数詞の表では、11〜19は「十」と一の位を通常1つのアクセント句で読む */
+   /* 11〜19は「十」と一の位を通常1つのアクセント句で読む */
    for (node = njd->head; node != NULL && node->next != NULL; node = node->next) {
       if (strcmp(NJDNode_get_string(node), NJD_SET_DIGIT_TEN) != 0 ||
           (node->prev != NULL &&
@@ -1265,7 +1414,7 @@ static void set_digit_accent_rules(NJD * njd)
 #if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
       /* 「第11番」「約11人」のように前に接頭詞などがある11〜19も、1桁の「第3番」(「ダ＼イ・サ＼ンバン」) と同じく「十」から新しいアクセント句を始める */
       /* 一の位の数詞は助数詞の前で句の頭にされているが、ここで「十」とつなぎ直すので、「十」の側で句を切る */
-      if (counter != NULL && node->prev != NULL &&
+      if (NJDNode_get_chain_flag(node) < 0 && counter != NULL && node->prev != NULL &&
           (is_counter_after_digits(counter) ||
            strcmp(NJDNode_get_pos_group1(counter), NJD_SET_DIGIT_FUKUSHIKANOU) == 0 ||
            strcmp(NJDNode_get_pos_group1(counter), NJD_SET_DIGIT_KAZU) == 0))
@@ -1287,7 +1436,7 @@ static void set_digit_accent_rules(NJD * njd)
             NJDNode_set_chain_rule(counter, "C1");
       }
 
-      /* 次の助数詞は、「十五階」「十五勝」のように一の位が「ゴ」「ヨ」「ク」でも1つのアクセント句で読むので、2つの句に分ける対象から外す */
+      /* 次の助数詞は、「十五階」「十五勝」「十五着」のように一の位が「ゴ」「ヨ」「ク」でも1つのアクセント句で読むので、2つの句に分ける対象から外す */
       if (is_short_counter &&
           (strcmp(NJDNode_get_string(counter), "階") == 0 ||
            strcmp(NJDNode_get_string(counter), "級") == 0 ||
@@ -1296,6 +1445,7 @@ static void set_digit_accent_rules(NJD * njd)
            strcmp(NJDNode_get_string(counter), "勝") == 0 ||
            strcmp(NJDNode_get_string(counter), "乗") == 0 ||
            strcmp(NJDNode_get_string(counter), "敗") == 0 ||
+           strcmp(NJDNode_get_string(counter), "着") == 0 ||
            strcmp(NJDNode_get_string(counter), "度目") == 0 ||
            strcmp(NJDNode_get_string(counter), "ウォン") == 0 ||
            strcmp(NJDNode_get_string(counter), "ギガ") == 0 ||
@@ -1312,7 +1462,7 @@ static void set_digit_accent_rules(NJD * njd)
          is_short_counter = 0;
       }
 
-      /* 一の位を1拍の「ゴ」「ヨ」「ク」で読む数に短い助数詞が続くとき (「十五分」「十四時」「十九時」) は、NHK アクセント辞典に最初に載っている形に合わせて2つのアクセント句に分ける */
+      /* 一の位を1拍の「ゴ」「ヨ」「ク」で読む数に短い助数詞が続くとき (「十五分」「十四時」「十九時」) は2つのアクセント句に分ける */
       if (is_short_counter && NJDNode_get_mora_size(digit_node) == 1 &&
           (digit == 4 || digit == 5 || digit == 9)) {
          NJDNode_set_chain_flag(digit_node, 0);
@@ -1325,6 +1475,21 @@ static void set_digit_accent_rules(NJD * njd)
             NJDNode_set_chain_rule(digit_node, "C1");
       }
    }
+
+#if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
+   /* 「JAL123便」「合計123円」「西暦1999年」のように、前の語の直後に「百」「千」で始まる位取りの数が続くときは、前の語へ結合せず「百」「千」から新しい句を始める */
+   /* 辞書や前段の処理がすでに連結フラグを明示したノードは上書きしない */
+   for (node = njd->head; node != NULL && node->next != NULL; node = node->next) {
+      if (NJDNode_get_chain_flag(node) >= 0 ||
+          (strcmp(NJDNode_get_string(node), njd_set_digit_rule_numeral_list5[1]) != 0 &&
+           strcmp(NJDNode_get_string(node), njd_set_digit_rule_numeral_list5[2]) != 0) ||
+          node->prev == NULL ||
+          strcmp(NJDNode_get_pos_group1(node->prev), NJD_SET_DIGIT_KAZU) == 0 ||
+          strcmp(NJDNode_get_pos_group1(node->next), NJD_SET_DIGIT_KAZU) != 0)
+         continue;
+      NJDNode_set_chain_flag(node, 0);
+   }
+#endif
 }
 
 #if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
@@ -2234,10 +2399,48 @@ static void finish_number_sequences(NJDNumberSequence *sequences)
    }
 }
 
+static int is_aviation_word(NJDNode *node)
+{
+   static const char *words[] = {
+      "航空", "航空機", "飛行機", "空港", "便名", "全日空", "日本航空",
+      "搭乗", "ＪＡＬ", "ＡＮＡ", "ＳＫＹ", "ＡＤＯ", "ＳＦＪ", "ＳＮＡ",
+      "ＪＴＡ", "ＪＡＣ", "ＯＲＣ", "ＩＢＸ", "ＡＫＸ", "ＲＡＣ", "ＨＡＣ", NULL
+   };
+   int i;
+   for (i = 0; words[i] != NULL; i++) {
+      if (strcmp(NJDNode_get_string(node), words[i]) == 0)
+         return 1;
+   }
+   return 0;
+}
+
+static int is_flight_number_counter(NJDNode *counter)
+{
+   NJDNode *start, *node;
+   if (counter == NULL || strcmp(NJDNode_get_string(counter), "便") != 0 || counter->prev == NULL ||
+       strcmp(NJDNode_get_pos_group1(counter->prev), NJD_SET_DIGIT_KAZU) != 0)
+      return 0;
+   start = counter->prev;
+   while (start->prev != NULL && strcmp(NJDNode_get_pos_group1(start->prev), NJD_SET_DIGIT_KAZU) == 0)
+      start = start->prev;
+   /* 「JAL3便」「飛行機の226便」は番号に直接付く航空会社名や「飛行機」で便名と判定し、「航空会社は3便を欠航した」は運航する便の本数として読む */
+   node = start->prev;
+   if (node != NULL && strcmp(NJDNode_get_string(node), "の") == 0)
+      node = node->prev;
+   if (node != NULL && is_aviation_word(node))
+      return 1;
+   /* 「3便に搭乗する」は搭乗する便の番号とし、「3便を増便する」「3便を運航する」の本数は通常の核を保つ */
+   node = counter->next;
+   if (node != NULL && strcmp(NJDNode_get_string(node), "に") == 0 && node->next != NULL &&
+       strcmp(NJDNode_get_string(node->next), "搭乗") == 0)
+      return 1;
+   return 0;
+}
+
 static void set_identifier_numerical_accents(NJD *njd)
 {
    NJDNode *start, *end, *node, *counter;
-   int has_thousand;
+   int has_thousand, is_flight;
    for (start = njd->head; start != NULL; start = start->next) {
       if (strcmp(NJDNode_get_pos_group1(start), NJD_SET_DIGIT_KAZU) != 0)
          continue;
@@ -2251,10 +2454,12 @@ static void set_identifier_numerical_accents(NJD *njd)
             break;
       }
       counter = end->next;
-      /* 「モハ205」は「ニヒャクゴ＼」と続け、通常の数量の「205円」は既存の結合規則を使う */
-      if ((!has_thousand && !has_identifier_context(start)) || (counter != NULL &&
+      is_flight = is_flight_number_counter(counter);
+      /* 「モハ205」「JAL123便」は「ニヒャクゴ＼」「ヒャクニ＼ジュー」と続け、通常の数量の「205円」は既存の結合規則を使う */
+      if ((!has_thousand && !has_identifier_context(start) && !is_flight) || (counter != NULL &&
           strcmp(NJDNode_get_pos_group2(counter), NJD_SET_DIGIT_JOSUUSHI) == 0 &&
-          !is_room_or_road_counter(counter) && strcmp(NJDNode_get_string(counter), "号機") != 0)) {
+          !is_room_or_road_counter(counter) && strcmp(NJDNode_get_string(counter), "号機") != 0 &&
+          !is_flight)) {
          start = end;
          continue;
       }
@@ -2263,10 +2468,13 @@ static void set_identifier_numerical_accents(NJD *njd)
          if (strcmp(NJDNode_get_string(node), "百") == 0 && node->prev != NULL &&
              strcmp(NJDNode_get_string(node->prev), "千") == 0)
             NJDNode_set_chain_flag(node, 0);
-         /* 「1032」「1021」は単独のセンと十の位をつなぎ、「センサ＼ンジュー」「センニ＼ジュー」と読む */
+         /* 「1032」「1021」「JAL123便」は単独のセン・ヒャクと十の位をつなぎ、「センサ＼ンジュー」「ヒャクニ＼ジュー」と読む */
+         /* 「1234便」のように「千」の後ろに「二百」が続く場合は、「セ＼ン」と「ニヒャクサ＼ンジュー」に分ける */
          if (node != start && node->prev != NULL &&
              (strcmp(NJDNode_get_string(node->prev), "千") == 0 ||
               strcmp(NJDNode_get_string(node->prev), "百") == 0) &&
+             !(strcmp(NJDNode_get_string(node->prev), "千") == 0 &&
+               node->next != NULL && strcmp(NJDNode_get_string(node->next), "百") == 0) &&
              number_digit(node) > 0 &&
              (NJDNode_get_mora_size(node->prev) == 2) &&
              (node->prev == start || strcmp(NJDNode_get_string(node->prev), "百") == 0)) {
@@ -2335,44 +2543,12 @@ static void set_railway_series_accent(NJD *njd)
    }
 }
 
-static int is_aviation_word(NJDNode *node)
-{
-   static const char *words[] = {
-      "航空", "航空機", "飛行機", "空港", "便名", "全日空", "日本航空",
-      "搭乗", "ＪＡＬ", "ＡＮＡ", "ＳＫＹ", "ＡＤＯ", "ＳＦＪ", "ＳＮＡ",
-      "ＪＴＡ", "ＪＡＣ", "ＯＲＣ", "ＩＢＸ", "ＡＫＸ", "ＲＡＣ", "ＨＡＣ", NULL
-   };
-   int i;
-   for (i = 0; words[i] != NULL; i++) {
-      if (strcmp(NJDNode_get_string(node), words[i]) == 0)
-         return 1;
-   }
-   return 0;
-}
-
 static void set_flight_number_accent(NJD *njd)
 {
-   NJDNode *counter, *node, *start;
-   int is_flight;
+   NJDNode *counter;
    for (counter = njd->head; counter != NULL; counter = counter->next) {
-      if (strcmp(NJDNode_get_string(counter), "便") != 0 || counter->prev == NULL ||
-          strcmp(NJDNode_get_pos_group1(counter->prev), NJD_SET_DIGIT_KAZU) != 0)
-         continue;
-      start = counter->prev;
-      while (start->prev != NULL && strcmp(NJDNode_get_pos_group1(start->prev), NJD_SET_DIGIT_KAZU) == 0)
-         start = start->prev;
-      /* 「JAL3便」「飛行機の226便」は番号に直接付く航空会社名や「飛行機」で便名と判定し、「航空会社は3便を欠航した」は運航する便の本数として読む */
-      node = start->prev;
-      if (node != NULL && strcmp(NJDNode_get_string(node), "の") == 0)
-         node = node->prev;
-      is_flight = node != NULL && is_aviation_word(node);
-      /* 「3便に搭乗する」は搭乗する便の番号とし、「3便を増便する」「3便を運航する」の本数は通常の核を保つ */
-      node = counter->next;
-      if (node != NULL && strcmp(NJDNode_get_string(node), "に") == 0 && node->next != NULL &&
-          strcmp(NJDNode_get_string(node->next), "搭乗") == 0)
-         is_flight = 1;
-      /* NHK アクセント辞典の便名の推奨型に合わせ、「サンビン」は平板、複数句の「226便」は最後の「ロクビン」を平板にする */
-      if (is_flight) {
+      /* 航空機の便名では最後のアクセント句を平板にする (「サンビン」「226便」の「ロクビン」) */
+      if (is_flight_number_counter(counter)) {
          NJDNode_set_chain_flag(counter, 1);
          NJDNode_set_chain_rule(counter, "C4");
          NJDNode_set_acc(counter, 0);
@@ -2832,7 +3008,11 @@ static void set_number_list_separator_phrases(NJD *njd)
 #if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
 static void set_fraction_readings_of_fun_words(NJD *njd)
 {
-   static const char *words[][2] = {{"三分", "サンブン"}, {"四分", "ヨンブン"}, {NULL, NULL}};
+   static const char *words[][3] = {
+      {"三分", "サンプン", "サンブン"},
+      {"四分", "ヨンプン", "ヨンブン"},
+      {NULL, NULL, NULL},
+   };
    NJDNode *node, *next;
    int i;
    /* 時間量の1語の「三分」「四分」(「サンプン」「ヨンプン」) に「の」を挟まずに数が続く「四分三」は、分数として「ヨンブンサン」と読む */
@@ -2846,9 +3026,10 @@ static void set_fraction_readings_of_fun_words(NJD *njd)
       if (is_counter_after_digits(next))
          continue;
       for (i = 0; words[i][0] != NULL; i++) {
-         if (strcmp(NJDNode_get_string(node), words[i][0]) == 0) {
-            NJDNode_set_read(node, words[i][1]);
-            NJDNode_set_pron(node, words[i][1]);
+         if (strcmp(NJDNode_get_string(node), words[i][0]) == 0 &&
+             strcmp(NJDNode_get_read(node), words[i][1]) == 0) {
+            NJDNode_set_read(node, words[i][2]);
+            NJDNode_set_pron(node, words[i][2]);
             break;
          }
       }
@@ -2902,24 +3083,121 @@ static void set_kurai_after_day_words(NJD *njd)
    }
 }
 
+static int ends_with_string(const char *str, const char *suffix)
+{
+   size_t len = strlen(str);
+   size_t suffix_len = strlen(suffix);
+   return len >= suffix_len && strcmp(str + len - suffix_len, suffix) == 0;
+}
+
+static int is_numeral_prefix(const char *str, size_t prefix_len)
+{
+   static const char *tokens[] = {
+      "０", "１", "２", "３", "４", "５", "６", "７", "８", "９",
+      "〇", "一", "二", "三", "四", "五", "六", "七", "八", "九",
+      "十", "百", "千", "万", "何", NULL,
+   };
+   size_t pos = 0;
+   int i;
+   if (prefix_len == 0)
+      return 0;
+   while (pos < prefix_len) {
+      size_t matched_len = 0;
+      for (i = 0; tokens[i] != NULL; i++) {
+         size_t token_len = strlen(tokens[i]);
+         if (pos + token_len <= prefix_len && strncmp(str + pos, tokens[i], token_len) == 0) {
+            matched_len = token_len;
+            break;
+         }
+      }
+      if (matched_len == 0)
+         return 0;
+      pos += matched_len;
+   }
+   return 1;
+}
+
 static void set_day_word_suffix_accents(NJD *njd)
 {
    NJDNode *node;
    const char *str;
+   const char *read;
+   const char *next_str;
    size_t length;
-   /* 辞書や数詞の処理が1語にした日付の語 (「一日」「二日」「四日」「千日」) に続く「目」は、数詞の後の「日」に続く「目」と同じく尾高型で結合する (「イチニチメ＼」「フツカメ＼」) */
+   /* 辞書や数詞の処理が1語にした「〜日」「〜時間」「〜年」「〜幕」に続く「目」は尾高型、「〜人」に続く「前」は平板型で結合する */
+   /* 1語の「何分」「三分」「四分」に「袖」「丈」が続くときは「ナンブ＼ソデ」「サンブ＼タケ」と1句で読む */
    for (node = njd->head; node != NULL && node->next != NULL; node = node->next) {
       str = NJDNode_get_string(node);
-      length = strlen(str);
-      if ((!starts_with_digit_character(node) && strncmp(str, "十", strlen("十")) != 0 &&
-           strncmp(str, "千", strlen("千")) != 0) ||
-          length <= strlen(NJD_SET_DIGIT_NICHI) ||
-          strcmp(str + length - strlen(NJD_SET_DIGIT_NICHI), NJD_SET_DIGIT_NICHI) != 0 ||
-          strcmp(NJDNode_get_string(node->next), "目") != 0 ||
-          strcmp(NJDNode_get_pos_group1(node->next), "接尾") != 0)
+      read = NJDNode_get_read(node);
+      next_str = NJDNode_get_string(node->next);
+      if (strcmp(str, "何") == 0 &&
+          strcmp(next_str, "選") == 0 &&
+          strcmp(NJDNode_get_pos_group1(node->next), "接尾") == 0) {
+         NJDNode_set_read(node, "ナン");
+         NJDNode_set_pron(node, "ナン");
+         NJDNode_set_mora_size(node, 2);
+         NJDNode_set_acc(node, 1);
+         NJDNode_set_chain_flag(node, 0);
+         NJDNode_set_chain_flag(node->next, 1);
+         NJDNode_set_chain_rule(node->next, "F4@-1");
          continue;
-      NJDNode_set_chain_flag(node->next, 1);
-      NJDNode_set_chain_rule(node->next, "F4@1");
+      }
+      if (is_garment_length_word(node->next) &&
+          !is_remaining_time_before_garment(node, node->next, strcmp(str, "何分") == 0)) {
+         const char *bu_read = NULL;
+         /* 「なにぶん丈が〜」のように別語義の「ナニブン」や地名の「ミブン」「サンブ」「シブ」は上書きしない */
+         if (strcmp(str, "何分") == 0 &&
+             (strcmp(read, "ナンプン") == 0 || strcmp(read, "ナンフン") == 0))
+            bu_read = "ナンブ";
+         else if (strcmp(str, "三分") == 0 && strcmp(read, "サンプン") == 0)
+            bu_read = "サンブ";
+         else if (strcmp(str, "四分") == 0 && strcmp(read, "ヨンプン") == 0)
+            bu_read = "ヨンブ";
+         if (bu_read != NULL) {
+            NJDNode_set_read(node, bu_read);
+            NJDNode_set_pron(node, bu_read);
+            NJDNode_set_mora_size(node, 3);
+            NJDNode_set_acc(node, 3);
+            NJDNode_set_chain_flag(node->next, 1);
+            NJDNode_set_chain_rule(node->next, "C3");
+            continue;
+         }
+      }
+      if (NJDNode_get_chain_flag(node->next) == 0 ||
+          strcmp(NJDNode_get_pos_group1(node->next), "接尾") != 0 ||
+          strcmp(NJDNode_get_pos_group2(node), "人名") == 0)
+         continue;
+      length = strlen(str);
+      if (strcmp(next_str, "目") == 0) {
+         int matched = 0;
+         if (ends_with_string(str, NJD_SET_DIGIT_NICHI) &&
+             is_numeral_prefix(str, length - strlen(NJD_SET_DIGIT_NICHI)))
+            matched = 1;
+         else if (ends_with_string(str, "時間") &&
+                  is_numeral_prefix(str, length - strlen("時間")) &&
+                  ends_with_string(read, "ジカン"))
+            matched = 1;
+         else if (ends_with_string(str, "年") &&
+                  is_numeral_prefix(str, length - strlen("年")) &&
+                  ends_with_string(read, "ネン"))
+            matched = 1;
+         else if (ends_with_string(str, "幕") &&
+                  is_numeral_prefix(str, length - strlen("幕")) &&
+                  ends_with_string(read, "マク"))
+            matched = 1;
+         if (matched) {
+            NJDNode_set_chain_flag(node->next, 1);
+            NJDNode_set_chain_rule(node->next, "F4@1");
+         }
+      } else if (strcmp(next_str, "前") == 0 &&
+                 ends_with_string(str, NJD_SET_DIGIT_NIN) &&
+                 is_numeral_prefix(str, length - strlen(NJD_SET_DIGIT_NIN)) &&
+                 (ends_with_string(read, "ニン") || ends_with_string(read, "タリ")) &&
+                 strcmp(read, "バンニン") != 0 &&
+                 strcmp(read, "ヒトリ") != 0) {
+         NJDNode_set_chain_flag(node->next, 1);
+         NJDNode_set_chain_rule(node->next, "F5");
+      }
    }
 }
 
@@ -3096,19 +3374,28 @@ void njd_set_digit(NJD * njd)
 #if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
              /* 一般名詞や接尾辞として解析された助数詞も、小数の桁の後でなければ助数詞として扱う */
              || (is_decimal_digit(node->prev) == 0 &&
-                 search_numerative_class(njd_set_digit_rule_counter_words, node))) {
+                 is_counter_word_node(node))) {
             /* 「8個」「8回」の「ハッ」と、それに伴う助数詞の濁音・半濁音は後で戻すことがあるので、変える前の発音を控える */
             char counter_pron_before[64];
             strncpy(counter_pron_before, NJDNode_get_pron(node), sizeof(counter_pron_before) - 1);
             counter_pron_before[sizeof(counter_pron_before) - 1] = '\0';
+            /* 数詞の「何」に助数詞が続くときは、一般名詞のまま扱う助数詞の前でも「ナニ」でなく「ナン」と読む */
+            if (strcmp(NJDNode_get_string(node->prev), "何") == 0 &&
+                strcmp(NJDNode_get_read(node->prev), "ナニ") == 0) {
+               NJDNode_set_read(node->prev, "ナン");
+               NJDNode_set_pron(node->prev, "ナン");
+               NJDNode_set_mora_size(node->prev, 2);
+            }
             /* 数詞に続く「部屋」は「ヘヤ」、相撲部屋などの複合語は辞書の「ベヤ」を使う */
             if (strcmp(NJDNode_get_string(node), "部屋") == 0 &&
                 strcmp(NJDNode_get_read(node), "ベヤ") == 0) {
                NJDNode_set_read(node, "ヘヤ");
                NJDNode_set_pron(node, "ヘヤ");
             }
-            /* 数詞に続く「石」は石高の単位として「コク」を使う */
-            if (strcmp(NJDNode_get_string(node), "石") == 0) {
+            /* 数詞に続く「石」は石高の単位として「コク」を使い、ユーザー辞書で別の読みを登録した語は上書きしない */
+            if (strcmp(NJDNode_get_string(node), "石") == 0 &&
+                (strcmp(NJDNode_get_read(node), "イシ") == 0 ||
+                 strcmp(NJDNode_get_read(node), "セキ") == 0)) {
                NJDNode_set_read(node, "コク");
                NJDNode_set_pron(node, "コク");
             }
@@ -3123,8 +3410,10 @@ void njd_set_digit(NJD * njd)
                NJDNode_set_pron(node, "ゲン");
                NJDNode_set_mora_size(node, 2);
             }
-            /* 数詞に続く「里」は距離の単位として「リ」を使い、村里の「サト」とは読まない */
-            if (strcmp(NJDNode_get_string(node), "里") == 0) {
+            /* 数詞に続く「里」は距離の単位として「リ」を使い、村里の「サト」とは読まず、ユーザー辞書で別の読みを登録した語は上書きしない */
+            if (strcmp(NJDNode_get_string(node), "里") == 0 &&
+                (strcmp(NJDNode_get_read(node), "サト") == 0 ||
+                 strcmp(NJDNode_get_read(node), "ザト") == 0)) {
                NJDNode_set_read(node, "リ");
                NJDNode_set_pron(node, "リ");
                NJDNode_set_mora_size(node, 1);
@@ -3144,13 +3433,22 @@ void njd_set_digit(NJD * njd)
                 strcmp(NJDNode_get_read(node), "ブン") == 0) {
                /* 分数の分母の「ブン」の前では、時間量の「ヒャップン」「ロップン」のように数詞を促音化しない (「ヒャクブンノイチ」) */
             }
-            else if (strcmp(NJDNode_get_string(node), "分") == 0 && node->next != NULL &&
-                strcmp(NJDNode_get_string(node->next), "袖") == 0) {
-               /* 「七分袖」の「分」は時間の「フン」ではなく割合の「ブ」と読み、数詞は「シ」「シチ」「ク」の形を使う */
+            else if (strcmp(NJDNode_get_string(node), "分") == 0 && is_garment_length_after_fun(node)) {
+               /* 「七分袖」「七分丈」の「分」は時間の「フン」ではなく割合の「ブ」と読み、数詞は「シ」「シチ」「ク」の形を使う */
                NJDNode_set_read(node, "ブ");
                NJDNode_set_pron(node, "ブ");
                NJDNode_set_mora_size(node, 1);
                convert_digit_pron(njd_set_digit_rule_conv_table1e, node->prev);
+            }
+            else if (strcmp(NJDNode_get_string(node), "畳") == 0 &&
+                     strcmp(NJDNode_get_string(node->prev), NJD_SET_DIGIT_FOUR) == 0 &&
+                     (node->prev->prev == NULL ||
+                      strcmp(NJDNode_get_pos_group1(node->prev->prev), NJD_SET_DIGIT_KAZU) != 0) &&
+                     node->next != NULL && strcmp(NJDNode_get_string(node->next), "半") == 0) {
+               /* 算用数字の「4畳半」は、1語の「四畳半」と同じく「ヨジョ＼ーハン」と読む */
+               NJDNode_set_read(node->prev, "ヨ");
+               NJDNode_set_pron(node->prev, "ヨ");
+               NJDNode_set_mora_size(node->prev, 1);
             }
             /* 「階」と「三階級」の「階」は、一・六・十・百だけを促音化し、建物の「8階」は「ハッカイ」でなく「ハチカイ」と読む */
             else if (strcmp(NJDNode_get_string(node), "階") == 0)
@@ -3406,7 +3704,7 @@ void njd_set_digit(NJD * njd)
               || strcmp(NJDNode_get_pos_group1(node->next), NJD_SET_DIGIT_FUKUSHIKANOU) == 0
 #if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
               || (is_decimal_digit(node) == 0 &&
-                  search_numerative_class(njd_set_digit_rule_counter_words, node->next))
+                  is_counter_word_node(node->next))
 #endif
               )) {
          /* convert class3 */
@@ -3492,6 +3790,11 @@ void njd_set_digit(NJD * njd)
    }
 
    for (node = njd->head; node != NULL; node = node->next) {
+#if defined(CHARSET_UTF_8) && !defined(ASCII_HEADER)
+      /* 「第14日」「第20日」「第24日」は何日目かを表す順番なので、「ヨッカ」「ハツカ」に変えず「ニチ」で読む */
+      if (node->prev != NULL && strcmp(NJDNode_get_string(node->prev), "第") == 0)
+         continue;
+#endif
       if ((node->prev == NULL
            || strcmp(NJDNode_get_pos_group1(node->prev), NJD_SET_DIGIT_KAZU) != 0)
           && node->next != NULL && node->next->next != NULL) {
