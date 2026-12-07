@@ -221,7 +221,7 @@ static const char *njd_set_digit_rule_numerative_class1b[] = {
    /* from paper */
    "年" /* ねん */ , "円",
    /* from dictionary */
-   "年間", "年生", "年代", "年度", "年版", "年余", "年余", "年来", "えん",
+   "年間", "年生", "年代", "年度", "年次", "年版", "年余", "年余", "年来", "えん",
    NULL
 };
 
